@@ -1418,10 +1418,13 @@ export function auditAiMatchRepetition(events: any[], prevEvents: any[], ctx: an
     skeletonCounts.set(sk, (skeletonCounts.get(sk) || 0) + 1);
   }
 
-  // Track severe repetitive pass->shot->outcome loops with identical actors
+  // Track severe repetitive pass->shot->outcome loops with identical actors and consecutive repeated openers
   const actionList = events.filter((e) => e && Number(e.min) >= 0);
   const tripletActorCounts = new Map<string, number>();
   let dupeSkeletonCount = 0;
+  let prevOpener = "";
+  let openerRunLen = 0;
+  let maxOpenerRunLen = 0;
 
   for (let i = 0; i < actionList.length; i++) {
     const ev = actionList[i];
@@ -1431,28 +1434,32 @@ export function auditAiMatchRepetition(events: any[], prevEvents: any[], ctx: an
 
     if (isBarePlaceholderOutcome(tp, rawTxt)) {
       bareOutcomes++;
-      if (bareExamples.length < 2) bareExamples.push(`${ev.min}' ${tp}: «${rawTxt}»`);
+      if (bareExamples.length < 3) bareExamples.push(`${ev.min}' ${tp}: «${rawTxt}»`);
     }
     if (isKnownLlmCliche(tp, rawTxt)) {
-      if (tp === "save") {
-        saveClicheCount++;
-        if (saveClicheCount >= 3) {
-          clicheCount++;
-          if (clicheExamples.length < 2) clicheExamples.push(`${ev.min}' «${rawTxt.slice(0, 60)}»`);
-        }
-      } else {
-        clicheCount++;
-        if (clicheExamples.length < 2) clicheExamples.push(`${ev.min}' «${rawTxt.slice(0, 60)}»`);
-      }
+      clicheCount++;
+      if (tp === "save") saveClicheCount++;
+      if (clicheExamples.length < 3) clicheExamples.push(`${ev.min}' «${rawTxt.slice(0, 60)}»`);
     }
 
     if (ACTION_SKELETON_TYPES.has(tp) && !ev.disallowedGoal && !ev.varPause && rawTxt.length >= 28) {
       const sk = `${tp}:${stripNamesAndClubsForSkeleton(rawTxt, ctx, ev)}`;
       const nextCnt = (skeletonCounts.get(sk) || 0) + 1;
       skeletonCounts.set(sk, nextCnt);
-      if (nextCnt === 3 && !/пенальти|с\s+точки/i.test(rawTxt)) {
+      if (nextCnt === 2 && !/пенальти|с\s+точки/i.test(rawTxt)) {
         dupeSkeletonCount++;
       }
+      const words = normTokenStr(rawTxt).replace(/[^а-яa-z0-9\s]/gi, " ").trim().split(/\s+/).slice(0, 2).join(" ");
+      if (words && words === prevOpener) {
+        openerRunLen++;
+        if (openerRunLen > maxOpenerRunLen) maxOpenerRunLen = openerRunLen;
+      } else {
+        prevOpener = words;
+        openerRunLen = 1;
+      }
+    } else {
+      prevOpener = "";
+      openerRunLen = 0;
     }
 
     if (tp === "shot" && i > 0) {
@@ -1469,22 +1476,144 @@ export function auditAiMatchRepetition(events: any[], prevEvents: any[], ctx: an
     }
   }
 
-  if (bareOutcomes >= 3) {
+  if (bareOutcomes >= 2) {
     issues.push(`в событиях save/miss/post обнаружены сухие однословные заглушки (${bareExamples.join(", ")}) — замени каждую на живое описание в 1–2 предложения без заглушек «Сейв!»/«Мимо!»`);
   }
-  if (clicheCount >= 4 || saveClicheCount >= 4) {
-    issues.push(`обнаружены однотипные клише-повторы (${clicheExamples.join("; ")}) — замени шаблоны вроде «кончиками пальцев переводит на угловой» на разнообразные рабочие сейвы и промахи`);
+  if (clicheCount >= 2 || saveClicheCount >= 2) {
+    issues.push(`обнаружены однотипные клише-повторы (${clicheExamples.join("; ")}) — замени шаблоны вроде «кончиками пальцев переводит на угловой» и «получает мяч и бьёт» на разнообразные живые описания`);
   }
-  const repeatedTriplets = [...tripletActorCounts.entries()].filter(([, cnt]) => cnt >= 4).map(([pair]) => pair);
-  if (repeatedTriplets.length > 0 || dupeSkeletonCount >= 5) {
-    issues.push(`эпизоды однообразно дублируют друг друга (многократные повторные связки pass->shot->outcome${repeatedTriplets.length ? ` через ${repeatedTriplets.slice(0, 2).join(", ")}` : ""}) — чередуй дриблинг, стандарты, блоки защитников, дальние удары и других игроков состава`);
+  const repeatedTriplets = [...tripletActorCounts.entries()].filter(([, cnt]) => cnt >= 3).map(([pair]) => pair);
+  if (repeatedTriplets.length > 0 || dupeSkeletonCount >= 3 || maxOpenerRunLen >= 3) {
+    issues.push(`эпизоды однообразно дублируют друг друга (повторные связки pass->shot->outcome${repeatedTriplets.length ? ` через ${repeatedTriplets.slice(0, 2).join(", ")}` : ""} или одинаковые зачины фраз) — чередуй дриблинг, стандарты, блоки защитников, дальние удары и других игроков состава`);
   }
 
   return issues;
 }
 
-export function diversifyMatchEvents(events: any[], _prevEvents: any[], _ctx: any): any[] {
-  return Array.isArray(events) ? events : [];
+const SAVE_PHRASE_POOL = [
+  (gk: string, shooterGen: string) => `${gk} грамотно выбирает позицию в створе и уверенно забирает мяч в перчатки после удара ${shooterGen}.`,
+  (gk: string, shooterGen: string) => `${gk} быстро складывается к газону и гасит плотный удар ${shooterGen} в сторону от опасной зоны.`,
+  (gk: string, shooterGen: string) => `${gk} вовремя сокращает угол обстрела и щитком парирует резкий выстрел ${shooterGen}!`,
+  (gk: string, shooterGen: string) => `${gk} накрывает мяч на грудь без отскока — ${shooterGen ? `удар ${shooterGen}` : "этот удар"} не застаёт вратаря врасплох.`,
+  (gk: string, shooterGen: string) => `${gk} реагирует на отскок от газона и жёсткими ладонями отводит угрозу к боковой линии.`
+];
+
+const MISS_PHRASE_POOL = [
+  (shooter: string) => `${shooter} пробивает с ходу, но мяч проходит чуть выше перекладины — без работы для голкипера.`,
+  (shooter: string) => `В считанных сантиметрах от стойки! ${shooter} вкладывается в удар, но точности не хватает.`,
+  (shooter: string) => `${shooter} пытается подкрутить в дальний угол, однако мяч уходит за лицевую линию мимо створа.`,
+  (shooter: string) => `Не ложится мяч на ногу как следует: после удара ${shooter ? `футболиста «${shooter}»` : "атакующего игрока"} снаряд уходит значительно правее цели.`
+];
+
+const POST_PHRASE_POOL = [
+  (shooterGen: string) => `Звон каркаса! После удара ${shooterGen} мяч сотрясает штангу и отскакивает обратно в поле.`,
+  (shooterGen: string) => `ПЕРЕКЛАДИНА! Мощнейший выстрел ${shooterGen} принимает на себя верхняя планка — защитники первыми успевают на подбор.`,
+  (shooterGen: string) => `Каркас спасает ворота! Снаряд после удара ${shooterGen} задевает стойку и уходит в сторону от створа.`
+];
+
+const SHOT_LEAD_REPLACEMENTS = [
+  "подхватывает мяч на свободном пространстве и резко пробивает по воротам",
+  "находит коридор перед штрафной и плотно прикладывается по мячу",
+  "мгновенно подрабатывает снаряд под рабочую ногу и наносит хлёсткий удар",
+  "опережает опекуна на полшага и без промедления бьёт в створ"
+];
+
+const VARIED_TRANSITION_PREFIXES = [
+  "На новом витке атаки ",
+  "Без паузы в развитии ",
+  "В динамике эпизода ",
+  "Тут же в развитии эпизода "
+];
+
+export function diversifyMatchEvents(events: any[], prevEvents: any[], ctx: any): any[] {
+  if (!Array.isArray(events) || !events.length) return [];
+
+  const seenSkeletons = new Set<string>();
+  const seenOpenerSeq: string[] = [];
+  for (const pe of prevEvents || []) {
+    if (!pe || Number(pe.min) < 0 || !pe.text) continue;
+    const tp = String(pe.type || "");
+    if (!ACTION_SKELETON_TYPES.has(tp)) continue;
+    seenSkeletons.add(`${tp}:${stripNamesAndClubsForSkeleton(pe.text, ctx, pe)}`);
+    const op = normTokenStr(pe.text).replace(/[^а-яa-z0-9\s]/gi, " ").trim().split(/\s+/).slice(0, 2).join(" ");
+    if (op) seenOpenerSeq.push(op);
+  }
+
+  let savePoolIdx = 0;
+  let missPoolIdx = 0;
+  let postPoolIdx = 0;
+  let shotRepIdx = 0;
+  let prefixIdx = 0;
+  let lastShotShooter = "";
+
+  return events.map((rawEv, idx) => {
+    if (!rawEv || Number(rawEv.min) < 0) return rawEv;
+    const ev = { ...rawEv };
+    const tp = String(ev.type || "");
+    let txt = String(ev.text || "").trim();
+    if (!txt) return ev;
+
+    const p0 = String(ev.players?.[0] || (ev.pids?.[0] && ctx?.names?.[ev.pids[0]]) || "").trim();
+    const p1 = String(ev.players?.[1] || (ev.pids?.[1] && ctx?.names?.[ev.pids[1]]) || "").trim();
+    if (tp === "shot" && p0) lastShotShooter = p0;
+
+    // 1. Enrich bare 1-2 word outcome stubs (save / miss / post)
+    if (isBarePlaceholderOutcome(tp, txt)) {
+      if (tp === "save") {
+        const gkName = p0 || "Голкипер";
+        const shooterRaw = p1 || lastShotShooter;
+        const shooterGen = shooterRaw ? inflectRuPerson(shooterRaw, "gen") : "соперника";
+        ev.text = SAVE_PHRASE_POOL[(savePoolIdx++ + idx) % SAVE_PHRASE_POOL.length](gkName, shooterGen);
+        return ev;
+      }
+      if (tp === "miss") {
+        const shooter = p0 || lastShotShooter || "Нападающий";
+        ev.text = MISS_PHRASE_POOL[(missPoolIdx++ + idx) % MISS_PHRASE_POOL.length](shooter);
+        return ev;
+      }
+      if (tp === "post") {
+        const shooterRaw = p0 || lastShotShooter;
+        const shooterGen = shooterRaw ? inflectRuPerson(shooterRaw, "gen") : "бьющего";
+        ev.text = POST_PHRASE_POOL[(postPoolIdx++ + idx) % POST_PHRASE_POOL.length](shooterGen);
+        return ev;
+      }
+    }
+
+    // 2. Strip/diversify banned LLM clichés
+    if (tp === "shot" && /получает\s+мяч\s+и\s+(?:сразу\s+же\s+)?бь[её]т/i.test(txt)) {
+      const repl = SHOT_LEAD_REPLACEMENTS[(shotRepIdx++ + idx) % SHOT_LEAD_REPLACEMENTS.length];
+      txt = txt.replace(/получает\s+мяч\s+и\s+(?:сразу\s+же\s+)?бь[её]т/i, repl);
+    } else if (tp === "save" && isKnownLlmCliche("save", txt)) {
+      const gkName = p0 || "Вратарь";
+      const shooterRaw = p1 || lastShotShooter;
+      const shooterGen = shooterRaw ? inflectRuPerson(shooterRaw, "gen") : "соперника";
+      txt = SAVE_PHRASE_POOL[(savePoolIdx++ + idx) % SAVE_PHRASE_POOL.length](gkName, shooterGen);
+    }
+
+    // 3. Break repetitive syntactic skeletons or consecutive identical openings
+    if (ACTION_SKELETON_TYPES.has(tp) && !ev.disallowedGoal && !ev.varPause && txt.length >= 20) {
+      const sk = `${tp}:${stripNamesAndClubsForSkeleton(txt, ctx, ev)}`;
+      const op = normTokenStr(txt).replace(/[^а-яa-z0-9\s]/gi, " ").trim().split(/\s+/).slice(0, 2).join(" ");
+      const tailOps = seenOpenerSeq.slice(-2);
+      const isOpenerStreak = Boolean(op && tailOps.length === 2 && tailOps[0] === op && tailOps[1] === op);
+      const isDupSkeleton = seenSkeletons.has(sk) && !/пенальти|с\s+точки/i.test(txt);
+
+      if (isOpenerStreak || (isDupSkeleton && txt.length < 140)) {
+        const pref = VARIED_TRANSITION_PREFIXES[(prefixIdx++ + idx) % VARIED_TRANSITION_PREFIXES.length];
+        const firstChar = txt.charAt(0);
+        const loweredStart = firstChar && firstChar === firstChar.toUpperCase() && !/^[А-ЯЁ]{2,}/.test(txt.slice(0, 4))
+          ? firstChar.toLowerCase() + txt.slice(1)
+          : txt;
+        txt = `${pref}${loweredStart}`;
+      }
+      seenSkeletons.add(sk);
+      if (op) seenOpenerSeq.push(op);
+    }
+
+    ev.text = txt;
+    return ev;
+  });
 }
+
 
 

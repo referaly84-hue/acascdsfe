@@ -1809,7 +1809,7 @@ async function startServer() {
     console.log(`[Secrets] ${secSt.location}: ${!secSt.exists ? "файл не найден (проверены ./secrets.json, data/secrets.json, /etc/secrets/secrets.json, env SECRETS_JSON)" : secSt.parseError ? "ошибка JSON (" + secSt.parseError + ")" : secSt.empty ? "файл найден, но поля пустые" : "загружен"} | БД: ${__srvCtx.pgActive ? "PostgreSQL" : __srvCtx.HARDCODED.databaseUrl ? "PostgreSQL (недоступен)" : "data/db.json"}`);
     const activeProvs = __srvCtx.provList();
     if (!activeProvs.length) {
-      console.log("\u041A\u043B\u044E\u0447\u0435\u0439 \u043D\u0435\u0439\u0440\u043E\u0441\u0435\u0442\u0438 \u043D\u0435\u0442 \u2014 \u0441\u0438\u043C\u0443\u043B\u044F\u0446\u0438\u044F \u0440\u0430\u0431\u043E\u0442\u0430\u0435\u0442 \u043D\u0430 \u0437\u0430\u043F\u0430\u0441\u043D\u043E\u043C \u0433\u0435\u043D\u0435\u0440\u0430\u0442\u043E\u0440\u0435. \u0414\u043E\u0431\u0430\u0432\u044C\u0442\u0435 \u043A\u043B\u044E\u0447 \u0432 \u043D\u0430\u0441\u0442\u0440\u043E\u0439\u043A\u0430\u0445 \u0430\u0434\u043C\u0438\u043D\u043A\u0438 \u0438\u043B\u0438 \u0447\u0435\u0440\u0435\u0437 \u043F\u0435\u0440\u0435\u043C\u0435\u043D\u043D\u044B\u0435 \u043E\u043A\u0440\u0443\u0436\u0435\u043D\u0438\u044F.");
+      console.log("Ключей нейросети нет — генерация матчей заблокирована (требуется ИИ-ключ). Добавьте ключ в настройках админки или через переменные окружения.");
     } else {
       console.log(`\u0410\u043A\u0442\u0438\u0432\u043D\u044B\u0445 \u043A\u043B\u044E\u0447\u0435\u0439 \u043D\u0435\u0439\u0440\u043E\u0441\u0435\u0442\u0438: ${activeProvs.length} (\u043C\u043E\u0434\u0435\u043B\u044C Gemini: ${activeProvs.find((x) => x.n === "gemini")?.model || "—"})`);
     }

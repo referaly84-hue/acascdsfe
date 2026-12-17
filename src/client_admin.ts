@@ -229,7 +229,7 @@ async function pgAdmin(app: any) {
   };
 
   if (!ov.keys.gemini && !ov.keys.mistral && !ov.keys.openrouter) {
-    ab.insertAdjacentHTML('beforebegin', '<div class="warn" style="margin-bottom:12px">Ключей нейросети нет: матчи идут на запасном генераторе, карточки игроков пустые. Добавьте ключ во вкладке «Настройки».</div>');
+    ab.insertAdjacentHTML('beforebegin', '<div class="warn" style="margin-bottom:12px">Ключей нейросети нет: генерация матчей и карточек игроков недоступна (сервер вернёт ошибку до добавления ключа). Добавьте ключ во вкладке «Настройки».</div>');
   }
 
   if (__cliCtx.AT === 'matches') {

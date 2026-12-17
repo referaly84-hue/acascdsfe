@@ -449,6 +449,12 @@ function computeLiveEventDelayMs(e: any, nx: any, settings: any) {
     } else if (e.type === "foul" && nx.type === "yellow") {
       const target = Math.round(1450 * suspenseScale);
       d = Math.max(d, __srvCtx.clamp(target, 950, 2200));
+    } else if (e.type === "pen_shootout_start" && String(nx.type || "").startsWith("pen_shootout_")) {
+      const target = Math.round(3200 * suspenseScale);
+      d = Math.max(d, __srvCtx.clamp(target, 1800, 4800));
+    } else if (String(e.type || "").startsWith("pen_shootout_") && String(nx.type || "").startsWith("pen_shootout_")) {
+      const target = Math.round(4200 * suspenseScale);
+      d = Math.max(d, __srvCtx.clamp(target, 2100, 6800));
     }
   }
   if (e.type === "halftime") d = Math.max(d, (Number(settings?.breakSec) || 60) * 1e3);
@@ -1423,7 +1429,7 @@ function normalizeEvents(raw, a, b, ctx, prev, minEv = 3, opts?: { strictLegionS
   }
   if (minEv > 0 && !opts?.lenient && out.length > 0) {
     const aiRepProbs = auditAiMatchRepetition(out, prev, ctx);
-    for (const rp of aiRepProbs) probs.push(rp);
+    for (const rp of aiRepProbs) fatalProbs.push(rp);
   }
   {
     const g = out.filter((x) => x.type === "goal" || x.type === "own_goal");
@@ -1436,7 +1442,7 @@ function normalizeEvents(raw, a, b, ctx, prev, minEv = 3, opts?: { strictLegionS
   const maxMinorProbs = out.length >= 15 ? 8 : 4;
   if (probs.length > maxMinorProbs) throw new Error([...new Set(probs)].slice(0, 6).join("; "));
   if (!out.length && minEv > 0) throw new Error("\u043D\u0435\u0442 \u0432\u0430\u043B\u0438\u0434\u043D\u044B\u0445 \u0441\u043E\u0431\u044B\u0442\u0438\u0439");
-  if (minEv > 0 && out.length > 0) {
+  if ((minEv > 0 || b >= 1) && out.length > 0) {
     out = diversifyMatchEvents(out, prev, ctx);
   }
   // Enforce realistic match-clock waiting time for ongoing VAR checks when there is no intermediate live commentary beat
@@ -2263,7 +2269,7 @@ async function genLight(ctx) {
       const savedStadLight = saveFixtureStadiumAiEvalFromMatch(__srvCtx.getStadiumActCtx(), liveFixLight, payload.stateAtEnd.stadium_eval);
       if (savedStadLight) ctx.stadiumAiEval = savedStadLight;
       const rawEvents = payload.rawEvents;
-      let events = normalizeEvents(rawEvents, 1, totalMin, ctx, [], 0, { strictLegionSub: attempt === 0 });
+      let events = normalizeEvents(rawEvents, 1, totalMin, ctx, [], 0, { strictLegionSub: attempt === 0, lenient: attempt > 0 });
       let stats = payload.stats || null;
       let note = payload.note || "";
       const [gotH, gotA] = rescore(events);
@@ -2984,6 +2990,25 @@ function buildMatchShotMap(events: any[], ctx: any) {
       open = null;
       return;
     }
+
+    if (e.type === "own_goal") {
+      if (open) {
+        pushShot({
+          idx: i,
+          attSide: open.s,
+          shooterPid: open.pid,
+          gkPid: activeGk[open.s === "home" ? "away" : "home"],
+          outcome: "blocked",
+          shotEv: open.ev,
+          outcomeEv: null,
+          xg: open.xg,
+          isPenalty: open.isPenalty,
+          isFreekick: open.isFreekick
+        });
+        open = null;
+      }
+      return;
+    }
   });
 
   if (open) {
@@ -3038,7 +3063,7 @@ function computeStats(events, ctx, opts: any = null) {
   const staffCards: Array<{ side: string; teamId: string; person: string; role: string; type: string; min: number }> = [];
   const pl = (pid) => {
     if (!pid) return {};
-    return P[pid] ||= { id: pid, n: ctx.names[pid], t: ctx.pidTeam[pid], side: ctx.pidSide[pid], min: 0, g: 0, a: 0, yc: 0, rc: 0, tk: 0, sv: 0, sh: 0, xg: 0, ff: 0, fa: 0, cs: 0 };
+    return P[pid] ||= { id: pid, n: ctx.names[pid], t: ctx.pidTeam[pid], side: ctx.pidSide[pid], min: 0, g: 0, a: 0, og: 0, yc: 0, rc: 0, tk: 0, sv: 0, sh: 0, xg: 0, ff: 0, fa: 0, cs: 0 };
   };
   const start = {}, end = {}, subbedInPids = /* @__PURE__ */ new Set();
   for (const s of ["home", "away"]) {
@@ -3062,11 +3087,28 @@ function computeStats(events, ctx, opts: any = null) {
     : isFinal
       ? Math.max(schedMin, maxPositiveMin)
       : (hasStarted ? maxPositiveMin : 0);
-  const playT = /* @__PURE__ */ new Set(["possession", "pass", "dribble", "tackle", "shot", "corner", "freekick", "save", "miss", "post", "goal", "penalty", "offside"]);
+  const POSS_BASE_WEIGHT: Record<string, number> = {
+    possession: 18,
+    dribble: 13,
+    pass: 12,
+    corner: 9,
+    freekick: 9,
+    tackle: 7,
+    shot: 6
+  };
+  const ACTIVE_POSS_TYPES = /* @__PURE__ */ new Set(["possession", "pass", "dribble", "corner", "freekick"]);
+  const STOPPAGE_TYPES = /* @__PURE__ */ new Set(["halftime", "fulltime", "var", "injury", "cooling_break", "kit_issue", "incident"]);
   let open = null;
   events.forEach((e, i) => {
     const s = e.team, o = s === "home" ? "away" : "home", ok = s === "home" || s === "away", T = ok ? t[s] : null, To = ok ? t[o] : null;
-    if (ok && playT.has(e.type) && events[i + 1]) T && (posT[s] += __srvCtx.clamp(events[i + 1].min * 60 + events[i + 1].sec - (e.min * 60 + e.sec), 0, 75));
+    if (ok && POSS_BASE_WEIGHT[e.type] && T) {
+      posT[s] += POSS_BASE_WEIGHT[e.type];
+      const nxEv = events[i + 1];
+      if (nxEv && ACTIVE_POSS_TYPES.has(e.type) && !STOPPAGE_TYPES.has(nxEv.type)) {
+        const dt = (Number(nxEv.min || 0) * 60 + Number(nxEv.sec || 0)) - (Number(e.min || 0) * 60 + Number(e.sec || 0));
+        if (dt > 0) posT[s] += __srvCtx.clamp(dt, 2, 22);
+      }
+    }
     const p0 = e.pids?.[0], p1 = e.pids?.[1];
     switch (e.type) {
       case "shot":
@@ -3104,7 +3146,15 @@ function computeStats(events, ctx, opts: any = null) {
         open = null;
         break;
       case "own_goal":
-        if (ok) T.g++;
+        if (ok) {
+          T.g++;
+          const ogPid = [p0, p1].find((pid) => pid && ctx?.pidSide?.[pid] === o) || p0;
+          if (ogPid) {
+            const px = pl(ogPid);
+            if (px.og !== void 0) px.og++;
+          }
+        }
+        open = null;
         break;
       case "save":
         if (ok) {
@@ -3219,7 +3269,8 @@ function computeStats(events, ctx, opts: any = null) {
   for (const side of ["home", "away"]) t[side].xg = +t[side].xg.toFixed(2);
   for (const x of Object.values(P)) x.xg = +x.xg.toFixed(2);
   const tot = posT.home + posT.away;
-  const poss = tot > 0 ? [Math.round(posT.home / tot * 100)] : [50];
+  const rawHomePoss = tot > 0 ? Math.round(posT.home / tot * 100) : 50;
+  const poss = [tot > 0 ? __srvCtx.clamp(rawHomePoss, 18, 82) : 50];
   poss.push(100 - poss[0]);
   const shotMap = buildMatchShotMap(events, ctx);
   return { teams: t, players: P, poss, staffCards, shotMap };
@@ -3858,11 +3909,24 @@ async function finish(id, opts: { recovery?: boolean } = {}) {
   }
   const hadPenBefore = !!f.pen;
   const tbFinish = __srvCtx.resolveMatchTieBreakerRule(f);
-  if (!isRecovery && !f.pen && ((f.hg === f.ag && tbFinish.hasShootout) || tbFinish.alwaysShootout)) {
-    f.pen = shootout(f, m, { kicksPerSide: tbFinish.shootoutKicks });
+  const needsPoPen = needsPlayoffTieShootout(f);
+  if (!isRecovery && !f.pen && ((f.hg === f.ag && tbFinish.hasShootout) || tbFinish.alwaysShootout || needsPoPen)) {
+    f.pen = await shootoutWithAI(f, m, { kicksPerSide: tbFinish.shootoutKicks });
   }
   if (!isRecovery) __srvCtx.checkPlayoffShootout(f, m);
   if (!isRecovery && !hadPenBefore && f.pen?.kicks?.length) {
+    if (f.status === "live" && !m.light) {
+      const resumeIdx = Array.isArray(m.events) ? m.events.length : 0;
+      appendShootoutEventsToMatch(f, m, false);
+      f.pos = resumeIdx;
+      await __srvCtx.putMatchNow(id, m);
+      __srvCtx.saveNow(true);
+      if (timers[id]) clearTimeout(timers[id]);
+      timers[id] = setTimeout(() => {
+        if (__srvCtx.fx(id)?.status === "live") startLive(id);
+      }, 2200);
+      return;
+    }
     appendShootoutEventsToMatch(f, m, true);
   }
   const HName = __srvCtx.sideDisplayName(f, "home"), AName = __srvCtx.sideDisplayName(f, "away");
@@ -4108,7 +4172,7 @@ async function finish(id, opts: { recovery?: boolean } = {}) {
     }
   }).catch((err) => console.error("Ошибка проверки скаутов:", err));
   const st = f.st;
-  if (!isRecovery && !hadPenBefore && f.pen?.kicks?.length) {
+  if (!isRecovery && !hadPenBefore && !f.tgShootoutSent && f.pen?.kicks?.length) {
     __srvCtx.tgShootout(f);
   }
   let lightHighlights = "";
@@ -4142,6 +4206,131 @@ ${__srvCtx.esc(__srvCtx.db.settings.siteUrl)}/#/match/${id}` : ""}`, { ruleKey: 
   }
 }
 
+function sanitizeShootoutText(txt: string): string {
+  let s = String(txt || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  s = s.replace(/кончиками\s+пальцев(?:\s+переводит|\s+касается|\s+отражает|\s+тащит)?/gi, "в отчаянном прыжке перчаткой");
+  s = s.replace(/^(?:Сейв!|Сейв\b[,!.:—-]*\s*)/i, "Вратарь спасает! ");
+  s = s.replace(/\s+Сейв!$/i, " Блестящее спасение!");
+  return s.trim();
+}
+
+function needsPlayoffTieShootout(f: any): boolean {
+  if (!f) return false;
+  const isTrnPo = String(f.comp || "").startsWith("tournament_") && !!f.tournamentPlayoff;
+  const isCupRplTwoLeg = f.comp === "cup" && f.cupPath === "rpl_playoff" && (Number(f.leg) === 1 || Number(f.leg) === 2);
+  if (f.comp !== "playoff" && f.comp !== "playoff_rpl_fnl" && !isTrnPo && !isCupRplTwoLeg) return false;
+  if (isCupRplTwoLeg) {
+    if (Number(f.leg) !== 2) return false;
+    const leg1 = (__srvCtx.db.fixtures || []).find((x: any) => x.comp === "cup" && x.season === f.season && x.tieId === f.tieId && Number(x.leg) === 1);
+    if (!leg1 || (leg1.status !== "done" && leg1.hg === null)) return false;
+    const teamH = f.home;
+    const aggH = (leg1.home === teamH ? (leg1.hg || 0) : (leg1.ag || 0)) + (f.hg || 0);
+    const aggA = (leg1.home === teamH ? (leg1.ag || 0) : (leg1.hg || 0)) + (f.ag || 0);
+    return aggH === aggA;
+  }
+  if (f.playoffLeg === 2) {
+    const leg1 = (__srvCtx.db.fixtures || []).find((x: any) => x.season === f.season && x.playoffTieId === f.playoffTieId && x.playoffLeg === 1);
+    if (!leg1 || (leg1.status !== "done" && leg1.hg === null)) return false;
+    const aggH = (leg1.ag || 0) + (f.hg || 0);
+    const aggA = (leg1.hg || 0) + (f.ag || 0);
+    return aggH === aggA;
+  }
+  if (!f.playoffLeg || (f.playoffLeg === 1 && String(f.playoffTieId || "").startsWith("media"))) {
+    return (f.hg ?? 0) === (f.ag ?? 0);
+  }
+  return false;
+}
+
+function buildFallbackShootoutKick(
+  f: any,
+  side: "home" | "away",
+  roundNum: number,
+  hPart: any,
+  aPart: any,
+  hTakenIdx: number,
+  aTakenIdx: number,
+  hName: string,
+  aName: string,
+  r: () => number,
+  curH: number,
+  curA: number,
+  kickNum: number
+) {
+  const pick = <T,>(arr: T[]): T => arr[Math.floor(r() * arr.length)];
+  const isHome = side === "home";
+  const takers = isHome ? hPart.takers : aPart.takers;
+  const oppGk = isHome ? aPart.gk : hPart.gk;
+  const idx = isHome ? hTakenIdx : aTakenIdx;
+  const taker = takers[idx % takers.length] || { id: null, name: isHome ? `Игрок «${hName}»` : `Игрок «${aName}»`, pos: "ЦФ" };
+  const tName = taker.name || "Игрок";
+  const gkName = oppGk?.name || "вратарь";
+  const teamName = isHome ? hName : aName;
+  const takerPerf = Number(taker.avgRating || (Number(taker.rating) > 0 && Number(taker.rating) <= 10.5 ? taker.rating : 0));
+  const gkPerf = Number(oppGk?.avgRating || (Number(oppGk?.rating) > 0 && Number(oppGk?.rating) <= 10.5 ? oppGk.rating : 0));
+  const formBonus = (takerPerf > 0 ? (takerPerf - 6.7) * 0.025 : 0) - (gkPerf > 0 ? (gkPerf - 6.7) * 0.02 : 0) + Math.min(0.03, (Number(taker.goals) || 0) * 0.004);
+  const posBonus = taker.pos === "ЦФ" || taker.pos === "АП" ? 0.04 : taker.pos === "ЦЗ" || taker.pos === "ВР" ? -0.05 : 0;
+  const scoreProb = __srvCtx.clamp(0.76 + formBonus + posBonus, 0.64, 0.85);
+  const roll = r();
+  let outcome: "goal" | "saved" | "post" | "miss" = "goal";
+  let scored = false;
+  let nextH = curH;
+  let nextA = curA;
+  if (roll < scoreProb) {
+    scored = true;
+    outcome = "goal";
+    if (isHome) nextH++;
+    else nextA++;
+  } else {
+    const missRoll = r();
+    if (missRoll < 0.62) outcome = "saved";
+    else if (missRoll < 0.82) outcome = "post";
+    else outcome = "miss";
+  }
+  let text = "";
+  if (outcome === "goal") {
+    text = pick([
+      `${tName} хладнокровно разводит мяч и ${gkName} по разным углам — точный удар низом в левый угол!`,
+      `${tName} мощно пробивает под перекладину — ${gkName} угадал направление, но дотянуться шансов не было!`,
+      `${tName} уверенно реализует 11-метровый, отправляя мяч в правую девятку ворот ${gkName}!`,
+      `Пауза перед ударом — и ${tName} мягко направляет мяч в угол, пока ${gkName} валится в противоположную сторону!`,
+      `${tName} бьёт впритирку со штангой — ${gkName} в броске цепляет мяч перчаткой, но тот всё равно в сетке!`
+    ]);
+  } else if (outcome === "saved") {
+    text = pick([
+      `${gkName} вытягивается в струнку и вытаскивает тяжёлый удар ${tName} из нижнего угла!`,
+      `${tName} пробил в правый угол, но ${gkName} заранее прочитал замысел и намертво зафиксировал мяч!`,
+      `Реакция вратаря! ${gkName} успевает выставить ногу после удара ${tName} по центру ворот и выручает команду!`,
+      `${gkName} выигрывает дуэль нервов у ${tName}, в эффектном прыжке отбивая мяч в сторону от штанги!`
+    ]);
+  } else if (outcome === "post") {
+    text = pick([
+      `Каркас ворот! ${tName} отправляет ${gkName} в другой угол, но мяч со звоном сотрясает штангу и отскакивает в поле!`,
+      `Перекладина! ${tName} целил в самую девятку, но взял чуть выше — мяч отскакивает от каркаса!`
+    ]);
+  } else {
+    text = pick([
+      `Выше ворот! ${tName} вложился в удар на силу, но мяч улетел на трибуну за воротами!`,
+      `Неточно! ${tName} бьёт с подъёма, и мяч проносится в сантиметрах от внешней стороны штанги!`
+    ]);
+  }
+  return {
+    kickNum,
+    round: roundNum,
+    side,
+    teamId: f[side],
+    teamName,
+    takerPid: taker.id || null,
+    takerName: tName,
+    gkPid: oppGk?.id || null,
+    gkName,
+    scored,
+    outcome,
+    scoreAfter: [nextH, nextA] as [number, number],
+    text
+  };
+}
+
 function shootout(f, m: any = null, opts?: { kicksPerSide?: number }) {
   const r = __srvCtx.rng(`${f.id}_${f.hg ?? 0}_${f.ag ?? 0}_pen`);
   const matchObj = m || __srvCtx.getMatch(f.id) || null;
@@ -4152,78 +4341,25 @@ function shootout(f, m: any = null, opts?: { kicksPerSide?: number }) {
   let h = 0, a = 0;
   let hTaken = 0, aTaken = 0;
   const kicks: any[] = [];
-  const pick = <T,>(arr: T[]): T => arr[Math.floor(r() * arr.length)];
   const executeKick = (side: "home" | "away", roundNum: number) => {
-    const isHome = side === "home";
-    const takers = isHome ? hPart.takers : aPart.takers;
-    const oppGk = isHome ? aPart.gk : hPart.gk;
-    const idx = isHome ? hTaken++ : aTaken++;
-    const taker = takers[idx % takers.length] || { id: null, name: isHome ? `Игрок «${hName}»` : `Игрок «${aName}»`, pos: "ЦФ" };
-    const tName = taker.name || "Игрок";
-    const gkName = oppGk?.name || "вратарь";
-    const teamName = isHome ? hName : aName;
-    const takerPerf = Number(taker.avgRating || (Number(taker.rating) > 0 && Number(taker.rating) <= 10.5 ? taker.rating : 0));
-    const gkPerf = Number(oppGk?.avgRating || (Number(oppGk?.rating) > 0 && Number(oppGk?.rating) <= 10.5 ? oppGk.rating : 0));
-    const formBonus = (takerPerf > 0 ? (takerPerf - 6.7) * 0.025 : 0) - (gkPerf > 0 ? (gkPerf - 6.7) * 0.02 : 0) + Math.min(0.03, (Number(taker.goals) || 0) * 0.004);
-    const posBonus = taker.pos === "ЦФ" || taker.pos === "АП" ? 0.04 : taker.pos === "ЦЗ" || taker.pos === "ВР" ? -0.05 : 0;
-    const scoreProb = __srvCtx.clamp(0.76 + formBonus + posBonus, 0.64, 0.85);
-    const roll = r();
-    let outcome: "goal" | "saved" | "post" | "miss" = "goal";
-    let scored = false;
-    if (roll < scoreProb) {
-      scored = true;
-      outcome = "goal";
-      if (isHome) h++;
-      else a++;
-    } else {
-      const missRoll = r();
-      if (missRoll < 0.62) outcome = "saved";
-      else if (missRoll < 0.82) outcome = "post";
-      else outcome = "miss";
-    }
-    const scoreAfter: [number, number] = [h, a];
-    let text = "";
-    if (outcome === "goal") {
-      text = pick([
-        `${tName} хладнокровно разводит мяч и ${gkName} по разным углам — точный удар низом в левый угол!`,
-        `${tName} мощно пробивает под перекладину — ${gkName} угадал направление, но дотянуться шансов не было!`,
-        `${tName} уверенно реализует 11-метровый, отправляя мяч в правую девятку ворот ${gkName}!`,
-        `Пауза перед ударом — и ${tName} мягко отправляет мяч в угол, пока ${gkName} валится в противоположную сторону!`,
-        `${tName} бьёт впритирку со штангой — ${gkName} кончиками пальцев касается мяча, но тот всё равно в сетке!`
-      ]);
-    } else if (outcome === "saved") {
-      text = pick([
-        `${gkName} вытягивается в струнку и тащит сложнейший удар ${tName} из нижнего угла! Сейв!`,
-        `${tName} пробил в правый угол, но ${gkName} заранее прочитал замысел и намертво отразил мяч!`,
-        `Сейв! ${gkName} реагирует ногами на удар ${tName} почти по центру ворот и спасает свою команду!`,
-        `${gkName} выигрывает дуэль нервов у ${tName}, в эффектном прыжке переводя мяч мимо штанги!`
-      ]);
-    } else if (outcome === "post") {
-      text = pick([
-        `Каркас ворот! ${tName} отправляет ${gkName} в другой угол, но мяч со звоном сотрясает штангу и отскакивает в поле!`,
-        `Перекладина! ${tName} целил в самую девятку, но взял чуть выше — мяч отскакивает от каркаса!`
-      ]);
-    } else {
-      text = pick([
-        `Мимо! ${tName} пытается пробить на силу, но мяч уходит значительно выше перекладины!`,
-        `Неточно! ${tName} не попадает в створ — мяч прокатывается в сантиметрах от левой штанги!`
-      ]);
-    }
-    kicks.push({
-      kickNum: kicks.length + 1,
-      round: roundNum,
+    const k = buildFallbackShootoutKick(
+      f,
       side,
-      teamId: f[side],
-      teamName,
-      takerPid: taker.id || null,
-      takerName: tName,
-      gkPid: oppGk?.id || null,
-      gkName,
-      scored,
-      outcome,
-      scoreAfter,
-      text
-    });
+      roundNum,
+      hPart,
+      aPart,
+      side === "home" ? hTaken++ : hTaken,
+      side === "away" ? aTaken++ : aTaken,
+      hName,
+      aName,
+      r,
+      h,
+      a,
+      kicks.length + 1
+    );
+    h = k.scoreAfter[0];
+    a = k.scoreAfter[1];
+    kicks.push(k);
   };
   for (let roundNum = 1; roundNum <= kicksPerSide; roundNum++) {
     executeKick("home", roundNum);
@@ -4257,6 +4393,150 @@ function shootout(f, m: any = null, opts?: { kicksPerSide?: number }) {
   return { hg: h, ag: a, winner: h > a ? "home" : "away", kicks };
 }
 
+async function shootoutWithAI(f: any, m: any = null, opts?: { kicksPerSide?: number }) {
+  if (!__srvCtx.hasLLM()) return shootout(f, m, opts);
+  const r = __srvCtx.rng(`${f.id}_${f.hg ?? 0}_${f.ag ?? 0}_pen`);
+  const matchObj = m || __srvCtx.getMatch(f.id) || null;
+  const hPart = __srvCtx.getShootoutParticipants(f, matchObj, "home", r);
+  const aPart = __srvCtx.getShootoutParticipants(f, matchObj, "away", r);
+  const hName = __srvCtx.sideDisplayName(f, "home");
+  const aName = __srvCtx.sideDisplayName(f, "away");
+  const kicksPerSide = __srvCtx.clamp(Math.round(Number(opts?.kicksPerSide) || __srvCtx.resolveMatchTieBreakerRule(f).shootoutKicks || 5), 1, 10);
+  const booth = matchObj?.ctx?.commentatorBooth || resolveMatchCommentatorBooth(f, { homeName: hName, awayName: aName, comp: f.comp });
+  const boothNote = booth?.label ? `Комментатор матча: ${booth.label}.` : "";
+  const voiceNote = matchObj?.ctx?.voiceContinuityNote ? `Стиль эфира: ${matchObj.ctx.voiceContinuityNote}` : "";
+  const fmtPool = (part: any) => {
+    const list = (part?.takers || []).slice(0, 11).map((p: any) => `${p.id || ""} | ${p.name} (${p.pos || "ПЗ"})`);
+    return `Вратарь: ${part?.gk?.id || ""} | ${part?.gk?.name || "вратарь"}\nБьющие по порядку приоритета:\n${list.join("\n")}`;
+  };
+  const sys = `Ты режиссёр и комментатор футбольной трансляции. Разыграй драматичную, живую и реалистичную серию послематчевых пенальти.
+Верни строго один JSON-объект:
+{
+  "kicks": [
+    {
+      "round": 1,
+      "side": "home" | "away",
+      "takerId": "id игрока из списка или пусто",
+      "takerName": "Имя Фамилия",
+      "outcome": "goal" | "saved" | "post" | "miss",
+      "text": "1-2 ярких предложения комментатора про разбег, паузу, угол удара, реакцию вратаря и нерв трибун"
+    }
+  ]
+}
+ПРАВИЛА:
+1. В каждом раунде строго чередуй "home", затем "away" (начиная с round=1). Базовая серия — по ${kicksPerSide} ударов, но ОСТАНАВЛИВАЙСЯ СРАЗУ, как только одна команда досрочно гарантировала победу (разрыв больше оставшихся ударов соперника).
+2. Если после ${kicksPerSide} раундов ничья — продолжай до первого преимущества по итогам равного раунда (round=${kicksPerSide + 1} и далее).
+3. Используй ТОЛЬКО игроков и вратарей из переданных списков; в первых раундах бей лучшими исполнителями, без повторов одного и того же бьющего до тех пор, пока не пройдут все полевые.
+4. Реалистичный процент реализации (~70-80% голов, 1-3 промаха/сейва за серию). Разные сюжеты: развод вратаря, удар в девятку, штанга, паненка, тяжёлый прыжок кипера.
+5. ЗАПРЕЩЕНО писать однословную заглушку «Сейв!» и штамп «кончиками пальцев». Пиши естественным живым русским языком футбольного ТВ.`;
+
+  const user = `Матч: ${hName} ${f.hg ?? 0}:${f.ag ?? 0} ${aName} (${__srvCtx.compName(f)}, ${__srvCtx.roundLabel(f)})
+${boothNote} ${voiceNote}
+
+Хозяева (${hName}):
+${fmtPool(hPart)}
+
+Гости (${aName}):
+${fmtPool(aPart)}`;
+
+  try {
+    const res = await __srvCtx.llmJSON(sys, user, { task: "shootout", temp: 0.9, max: 6000 });
+    const rawKicks = Array.isArray(res?.kicks) ? res.kicks : Array.isArray(res) ? res : [];
+    if (!rawKicks.length) return shootout(f, m, opts);
+
+    const resolveAiKick = (side: "home" | "away", roundNum: number, aiRaw: any, curH: number, curA: number, kickNum: number, takenIdx: number) => {
+      if (!aiRaw || typeof aiRaw !== "object") {
+        return buildFallbackShootoutKick(f, side, roundNum, hPart, aPart, side === "home" ? takenIdx : 0, side === "away" ? takenIdx : 0, hName, aName, r, curH, curA, kickNum);
+      }
+      const isHome = side === "home";
+      const takers = isHome ? hPart.takers : aPart.takers;
+      const oppGk = isHome ? aPart.gk : hPart.gk;
+      const rawPid = String(aiRaw.takerId || aiRaw.takerPid || "").trim();
+      const rawName = String(aiRaw.takerName || aiRaw.taker || "").trim().toLowerCase();
+      const matchedTaker = (rawPid && takers.find((t: any) => String(t.id) === rawPid))
+        || (rawName && takers.find((t: any) => String(t.name || "").trim().toLowerCase() === rawName))
+        || takers[takenIdx % takers.length]
+        || { id: null, name: aiRaw.takerName || (isHome ? `Игрок «${hName}»` : `Игрок «${aName}»`), pos: "ЦФ" };
+      const rawOut = String(aiRaw.outcome || "").trim().toLowerCase();
+      const outcome: "goal" | "saved" | "post" | "miss" =
+        rawOut === "saved" || rawOut === "save" ? "saved"
+        : rawOut === "post" || rawOut === "bar" || rawOut === "woodwork" ? "post"
+        : rawOut === "miss" || rawOut === "missed" || rawOut === "over" || rawOut === "wide" ? "miss"
+        : rawOut === "goal" || rawOut === "scored" ? "goal"
+        : (aiRaw.scored === false ? "saved" : "goal");
+      const scored = outcome === "goal";
+      const nextH = curH + (scored && isHome ? 1 : 0);
+      const nextA = curA + (scored && !isHome ? 1 : 0);
+      let text = sanitizeShootoutText(String(aiRaw.text || aiRaw.commentary || ""));
+      if (text.length < 18) {
+        const fbK = buildFallbackShootoutKick(f, side, roundNum, hPart, aPart, isHome ? takenIdx : 0, !isHome ? takenIdx : 0, hName, aName, r, curH, curA, kickNum);
+        text = fbK.text;
+      }
+      return {
+        kickNum,
+        round: roundNum,
+        side,
+        teamId: f[side],
+        teamName: isHome ? hName : aName,
+        takerPid: matchedTaker.id || null,
+        takerName: matchedTaker.name || "Игрок",
+        gkPid: oppGk?.id || null,
+        gkName: oppGk?.name || "вратарь",
+        scored,
+        outcome,
+        scoreAfter: [nextH, nextA] as [number, number],
+        text
+      };
+    };
+
+    const hQueue = rawKicks.filter((x: any) => String(x?.side || "").toLowerCase() === "home");
+    const aQueue = rawKicks.filter((x: any) => String(x?.side || "").toLowerCase() === "away");
+    let h = 0, a = 0;
+    let hTaken = 0, aTaken = 0;
+    const kicks: any[] = [];
+
+    const pushAiOrFb = (side: "home" | "away", roundNum: number) => {
+      const takenIdx = side === "home" ? hTaken++ : aTaken++;
+      const aiRaw = side === "home" ? hQueue.shift() : aQueue.shift();
+      const k = resolveAiKick(side, roundNum, aiRaw, h, a, kicks.length + 1, takenIdx);
+      h = k.scoreAfter[0];
+      a = k.scoreAfter[1];
+      kicks.push(k);
+    };
+
+    for (let roundNum = 1; roundNum <= kicksPerSide; roundNum++) {
+      pushAiOrFb("home", roundNum);
+      if (h - a > kicksPerSide - aTaken || a - h > kicksPerSide - hTaken) break;
+      pushAiOrFb("away", roundNum);
+      if (h - a > kicksPerSide - aTaken || a - h > kicksPerSide - hTaken) break;
+    }
+
+    let sdRound = kicksPerSide + 1;
+    while (h === a && sdRound <= kicksPerSide + 15) {
+      pushAiOrFb("home", sdRound);
+      pushAiOrFb("away", sdRound);
+      sdRound++;
+    }
+    if (h === a) {
+      pushAiOrFb("home", sdRound);
+      if (h === a) {
+        const last = kicks[kicks.length - 1];
+        h++;
+        if (last) {
+          last.scored = true;
+          last.outcome = "goal";
+          last.scoreAfter = [h, a];
+          last.text = `${last.takerName} точным ударом под перекладину приносит победу своей команде в затянувшейся серии!`;
+        }
+      }
+    }
+    return { hg: h, ag: a, winner: h > a ? "home" : "away", kicks };
+  } catch (err: any) {
+    console.warn("shootoutWithAI fallback:", err?.message || err);
+    return shootout(f, m, opts);
+  }
+}
+
 function appendShootoutEventsToMatch(f: any, m: any, emitLive = false) {
   if (!m || !Array.isArray(m.events) || !f?.pen?.kicks?.length) return;
   if (m.events.some((ev: any) => String(ev.type || "").startsWith("pen_shootout"))) return;
@@ -4271,10 +4551,11 @@ function appendShootoutEventsToMatch(f: any, m: any, emitLive = false) {
     ? `${phaseLabel} завершилось вничью (${hScore}:${aScore}). Победитель определится в серии послематчевых пенальти!`
     : `Матч завершён со счётом ${hScore}:${aScore}, но по регламенту встречи проводится послематчевая серия пенальти!`;
   let idx = m.events.length;
+  let clockSec = baseMin * 60 + 59 + 20;
   const startEv = {
     i: idx++,
-    min: baseMin,
-    sec: 59,
+    min: Math.floor(clockSec / 60),
+    sec: clockSec % 60,
     team: "none",
     type: "pen_shootout_start",
     players: [],
@@ -4286,12 +4567,13 @@ function appendShootoutEventsToMatch(f: any, m: any, emitLive = false) {
   m.events.push(startEv);
   if (emitLive) pushLive(f.id, { type: "event", e: startEv });
   for (const k of f.pen.kicks) {
+    clockSec += 35;
     const evType = k.scored ? "pen_shootout_goal" : k.outcome === "saved" ? "pen_shootout_save" : "pen_shootout_miss";
-    const statusLabel = k.scored ? "ГОЛ" : k.outcome === "saved" ? "СЕЙВ" : "ПРОМАХ";
+    const statusLabel = k.scored ? "ГОЛ" : k.outcome === "saved" ? "СЕЙВ" : k.outcome === "post" ? "ШТАНГА" : "ПРОМАХ";
     const ev = {
       i: idx++,
-      min: baseMin,
-      sec: 59,
+      min: Math.floor(clockSec / 60),
+      sec: clockSec % 60,
       team: k.side,
       type: evType,
       players: [k.takerName, k.gkName].filter(Boolean),

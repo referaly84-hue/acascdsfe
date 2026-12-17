@@ -914,7 +914,8 @@ async function tgPump() {
 }
 function tgEvent(f, e) {
   if (!e) return;
-  if (String(e.type || "").startsWith("pen_shootout")) return;
+  const evType = String(e.type || "");
+  if (evType.startsWith("pen_shootout") && f?.status !== "live") return;
   const icon = __srvCtx.TGI[e.type] || "\u26A1";
   const hName = __srvCtx.esc(__srvCtx.sideDisplayName(f, "home"));
   const aName = __srvCtx.esc(__srvCtx.sideDisplayName(f, "away"));
@@ -924,7 +925,17 @@ function tgEvent(f, e) {
   const text = __srvCtx.esc(e.text || "");
   if (!text && !["kickoff", "halftime", "fulltime"].includes(e.type)) return;
   let title = "";
-  if (e.type === "goal" || e.type === "own_goal") {
+  if (evType === "pen_shootout_start") {
+    f.tgShootoutSent = true;
+    title = `🥅 <b>СЕРИЯ ПЕНАЛЬТИ! ${hName} — ${aName}</b>`;
+  } else if (evType === "pen_shootout_goal" || evType === "pen_shootout_save" || evType === "pen_shootout_miss") {
+    f.tgShootoutSent = true;
+    const kickIcon = evType === "pen_shootout_goal" ? "✅" : evType === "pen_shootout_save" ? "🧤" : "❌";
+    const verdict = evType === "pen_shootout_goal" ? "ГОЛ!" : evType === "pen_shootout_save" ? "СЕЙВ ВРАТАРЯ!" : "ПРОМАХ!";
+    const kickLbl = e.penKickLabel ? __srvCtx.esc(e.penKickLabel) : "Серия";
+    const ps = Array.isArray(e.penScore) ? ` · серия ${e.penScore[0]}:${e.penScore[1]}` : "";
+    title = `${kickIcon} <b>${kickLbl}: ${verdict} ${hName} — ${aName}${ps}</b>`;
+  } else if (e.type === "goal" || e.type === "own_goal") {
     title = `\u26BD <b>\u0413\u041E\u041B! ${hName} ${score} ${aName}</b> (${minute})`;
   } else if (e.type === "penalty") {
     title = `\u{1F3AF} <b>\u041F\u0415\u041D\u0410\u041B\u042C\u0422\u0418! ${hName} ${score} ${aName}</b> (${minute})`;
@@ -949,7 +960,7 @@ function tgEvent(f, e) {
   } else {
     title = `${icon} <b>${hName} ${score} ${aName}</b> \xB7 <b>${minute}</b>`;
   }
-  const isMotKey = __srvCtx.getMatchOfTheTourInfo(f).isMatchOfTheTour && ["goal", "own_goal", "penalty", "red", "second_yellow", "kickoff", "halftime", "fulltime"].includes(e.type);
+  const isMotKey = __srvCtx.getMatchOfTheTourInfo(f).isMatchOfTheTour && ["goal", "own_goal", "penalty", "red", "second_yellow", "kickoff", "halftime", "fulltime", "pen_shootout_start", "pen_shootout_goal"].includes(e.type);
   const motEvTag = isMotKey ? "⭐ <i>Матч тура</i>\n" : "";
   const personTag = e.person ? `\n👔 <b>${__srvCtx.esc(e.person)}</b> (${e.role === "head" ? "главный тренер" : "тренерский штаб"})` : "";
   const benchTag = e.benchCard ? `\n💺 <i>Со скамейки запасных</i>` : "";

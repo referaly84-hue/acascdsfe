@@ -244,7 +244,7 @@ ${isMot ? `
   ${__cliCtx.S.me?.role === 'admin' ? `<button id="btn_toggle_mot_match" class="btn alt sm" type="button" style="white-space:nowrap;border-color:#d97706;color:#854d0e;font-weight:700">${f.matchOfTheTourManual === true ? '↺ Вернуть автовыбор тура' : '✕ Снять статус матча тура'}</button>` : ''}
 </div>` : ''}
 <div id="sa_match_strip_host">${window.__RPL_STADIUM_ACT__ ? window.__RPL_STADIUM_ACT__.renderMatchdaySummaryStrip(M) : ''}</div>
-${f.pen && Array.isArray(f.pen.kicks) && f.pen.kicks.length ? `
+${f.status === 'done' && f.pen && Array.isArray(f.pen.kicks) && f.pen.kicks.length ? `
 <div class="panel" style="background:#fefce8;border-color:#fde047">
   <div class="row sp" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
     <h3 style="margin:0">🥅 Серия послематчевых пенальти: ${__cliCtx.e(f.homeName)} ${f.pen.hg} : ${f.pen.ag} ${__cliCtx.e(f.awayName)}</h3>
@@ -1771,7 +1771,7 @@ function paintMatch() {
     </div>
     ${M.genProgress && M.genProgress.upToMin > 0 ? `<div class="panel" style="background:#f0fdf4;border:1px solid #86efac;color:#166534;margin-bottom:10px"><b>✓ Часть матча уже сохранена (до ${Number(M.genProgress.upToMin)}-й мин.):</b> повторный запуск сразу продолжит с ${Number(M.genProgress.nextFromMin || (M.genProgress.upToMin + 1))}-й минуты без перезапуска готового отрезка.</div>` : ''}
     ${M.err ? `<div class="warn">Последняя ошибка запуска: ${__cliCtx.e(M.err)}</div>` : ''}
-    ${M.fallback ? '<div class="warn">Часть матча сгенерирована запасным генератором.</div>' : ''}
+    ${M.fallback ? '<div class="warn">Часть этого архивного матча создана старым резервным генератором (сейчас шаблонная генерация отключена).</div>' : ''}
     <div class="panel">
       <h3>Контекст, который получила нейросеть</h3>
       <div class="small">

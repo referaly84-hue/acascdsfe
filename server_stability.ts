@@ -639,8 +639,8 @@ export function createStabilityController(ctx: StabilityContext) {
         severity: "warn",
         source: "generation",
         category: "generation_fallback",
-        title: `Матч сгенерирован на запасном движке: ${matchLabel}`,
-        message: "Нейросеть не ответила на один или оба тайма — использована базовая симуляция",
+        title: `Частичная генерация матча (неполный ответ ИИ): ${matchLabel}`,
+        message: "Нейросеть не вернула полный ответ на один из отрезков — проверьте настройки ключей и квоты",
         fingerprint: `gen:fallback:${f?.id || "global"}`,
         details: {
           fixtureId: f?.id || "",

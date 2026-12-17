@@ -616,7 +616,7 @@ var pubFx = (f, compact = false, motMap?: Map<string, { winnerId: string | null;
       out.friendlyPrivacy = __srvCtx.normalizeFriendlyPrivacy(f.friendlyPrivacy);
     }
     if (__srvCtx.isClosedFriendly(f)) out.isClosedFriendly = true;
-    if (f.pen) out.pen = f.pen;
+    if (f.pen && f.status === "done") out.pen = f.pen;
     if (derbyFlags.derby) out.derby = true;
     if (derbyFlags.rivalry) out.rivalry = true;
     if (motInfo.isMatchOfTheTour) {
@@ -685,7 +685,7 @@ var pubFx = (f, compact = false, motMap?: Map<string, { winnerId: string | null;
     status: f.status,
     hg: f.hg,
     ag: f.ag,
-    pen: f.pen || null,
+    pen: f.pen && f.status === "done" ? f.pen : null,
     full: f.status === "live" || f.status === "done" ? !!f.st || f.status === "live" : __srvCtx.fullSim(f),
     derby: derbyFlags.derby,
     rivalry: derbyFlags.rivalry,
