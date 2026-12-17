@@ -507,9 +507,38 @@ function resolveCoachOrStaff(ctx: any, rawName: string, teamHint: "home" | "away
   return null;
 }
 
-function splitAttackTextIntoPhases(rawText: string, gkNamesLower: string[]) {
+function estimateContextualXg(ev: any, combinedText: string, outcomeType?: string): number {
+  const explicitXg = Number(ev?.xg);
+  if (Number.isFinite(explicitXg) && explicitXg >= 0.02 && explicitXg <= 0.96) {
+    return +explicitXg.toFixed(2);
+  }
+  const sz = String(ev?.shot_zone || ev?.shotZone || "").toLowerCase();
+  if (sz === "penalty") return 0.76;
+  if (sz === "six_yard") return 0.52;
+  if (sz === "box_center") return 0.30;
+  if (sz === "box_left" || sz === "box_right") return 0.17;
+  if (sz === "freekick") return 0.07;
+  if (sz.startsWith("outside_")) return 0.05;
+
+  const t = String(combinedText || "");
+  if (/(?:пуст[ыа-яё]*\s+(?:ворот|створ|угол)|с\s+(?:1|2|3|двух|тр[её]х|метра|пары\s+метров)\s|в\s+упор|из\s+вратарской|на\s+ленточке)/i.test(t)) return 0.68;
+  if (/(?:пенальти|11-метров|с\s+точки)/i.test(t)) return 0.76;
+  if (/(?:один\s+на\s+один|выход\s+один)/i.test(t)) return 0.45;
+  if (/из-за\s+штрафн|за\s+пределами\s+штрафн|дальн[а-яё]*\s+удар|с\s+(?:2[0-9]|3[0-5])\s+метров/i.test(t)) return 0.06;
+  if (/штрафн|с\s+линии\s+вратар|с\s+близк[а-яё]*\s+расстоян|головой/i.test(t)) return 0.25;
+
+  const ot = String(outcomeType || ev?.type || "");
+  if (ot === "goal") return 0.28;
+  if (ot === "save") return 0.16;
+  if (ot === "post") return 0.14;
+  if (ot === "miss") return 0.09;
+  return 0.12;
+}
+
+function splitAttackTextIntoPhases(rawText: string, gkNamesLower: string[], actorName = "") {
   const txt = String(rawText || "").trim();
   if (!txt) return null;
+
   const rawSentences: string[] = [];
   const sentRe = /[^.!?\u2026]+(?:[.!?\u2026]+|$)/g;
   let sm: RegExpExecArray | null;
@@ -561,55 +590,43 @@ function splitAttackTextIntoPhases(rawText: string, gkNamesLower: string[]) {
     return "other";
   };
 
-  const ensurePunct = (s: string, cap = false) => {
+  const countWords = (s: string) => (s.match(/[а-яёa-z]{2,}/gi) || []).length;
+  const finishSentence = (s: string, cap = false) => {
     let r = s.trim();
-    if (!r) return r;
+    if (!r) return "";
     if (cap) r = r.charAt(0).toUpperCase() + r.slice(1);
-    if (!/[.!?\u2026]$/.test(r)) r += "!";
+    if (!/[.!?\u2026]$/.test(r)) r += ".";
     return r;
   };
+  const cleanDetachedStart = (s: string, allowActorSub: boolean) => {
+    let r = s.trim();
+    r = r.replace(/^(?:Но|Однако|И|А)\s+/i, "");
+    if (allowActorSub && actorName && /^Он(?=\s+[а-яё])/i.test(r)) {
+      r = `${actorName} ${r.replace(/^Он\s+/i, "")}`;
+    }
+    return finishSentence(r, true);
+  };
 
+  // Split ONLY complete sentences, or unambiguous independent clauses joined by ', но ' / ', однако ' / '; ' where left side is a strike and right side is keeper/outcome
   const segments: string[] = [];
   for (const rawS of rawSentences) {
-    // Optionally break comma-joined "...бьёт, мяч летит..., Волков в броске..." into sentence clauses
-    const commaExpanded: string[] = [];
-    const commaFlightRe = /^(.*?(?:бь[её]т|пробива|выстрелива|удар|заряжает|стреляет|прикладыва|лупит|замыкает|наносит)[^,]*?),\s+((?:мяч|снаряд)\s+(?:летит|нес[её]тся|устремля|закручива|опускается|ныряет|свистит|стелется|идёт|взмыва).*)$/i;
-    const cm = commaFlightRe.exec(rawS);
-    if (cm) {
-      commaExpanded.push(ensurePunct(cm[1], false), ensurePunct(cm[2], true));
-    } else {
-      commaExpanded.push(rawS);
-    }
-
-    for (const s of commaExpanded) {
-      const dashParts = s.split(/\s+(?:—|–|;)\s+/);
-      if (dashParts.length >= 2) {
-        let splitDone = false;
-        const candidateParts: string[] = [];
-        let prevKind = "";
-        for (let k = 0; k < dashParts.length; k++) {
-          const part = dashParts[k].trim();
-          if (!part) continue;
-          const kind = classify(part);
-          if (k === 0) {
-            candidateParts.push(part);
-            prevKind = kind;
-          } else if (kind !== "other" && prevKind !== "other" && kind !== prevKind) {
-            splitDone = true;
-            candidateParts[candidateParts.length - 1] = ensurePunct(candidateParts[candidateParts.length - 1], false);
-            candidateParts.push(ensurePunct(part, true));
-            prevKind = kind;
-          } else {
-            candidateParts[candidateParts.length - 1] += ` — ${part}`;
-          }
-        }
-        if (splitDone && candidateParts.length > 1) {
-          for (const cp of candidateParts) segments.push(cp);
-          continue;
-        }
+    const coordMatch = rawS.match(/^(.{18,}?)(?:;\s+|,\s+(?:но|однако)\s+|,\s+(?:а\s+затем|после\s+чего)\s+)(.{18,})$/i);
+    if (coordMatch) {
+      const left = coordMatch[1].trim();
+      const right = coordMatch[2].trim();
+      const lKind = classify(left);
+      const rKind = classify(right);
+      if (
+        countWords(left) >= 3 &&
+        countWords(right) >= 3 &&
+        (lKind === "strike" || lKind === "flight") &&
+        (rKind === "outcome" || rKind === "keeper")
+      ) {
+        segments.push(finishSentence(left, false), cleanDetachedStart(right, false));
+        continue;
       }
-      segments.push(s);
     }
+    segments.push(rawS);
   }
 
   const strike: string[] = [];
@@ -617,7 +634,7 @@ function splitAttackTextIntoPhases(rawText: string, gkNamesLower: string[]) {
   const keeper: string[] = [];
   const outcome: string[] = [];
 
-  let phaseOrder = 0; // 0: start/strike, 1: flight, 2: keeper, 3: outcome
+  let phaseOrder = 0; // 0: strike/buildup, 1: flight, 2: keeper, 3: outcome
   for (const seg of segments) {
     const kind = classify(seg);
     if (kind === "outcome") {
@@ -657,6 +674,42 @@ function splitAttackTextIntoPhases(rawText: string, gkNamesLower: string[]) {
     }
   }
 
+  // Merge tiny intermediate scraps (< 24 chars or < 4 words) so we never emit broken fragments
+  const mergeTiny = (parts: string[], target: string[]) => {
+    if (!parts.length) return;
+    const joined = parts.join(" ").trim();
+    if (joined.length < 24 || countWords(joined) < 4) {
+      target.push(...parts);
+      parts.length = 0;
+    }
+  };
+  if (flight.length && !keeper.length && outcome.length) {
+    // Wait: if flight is solid (>= 24 chars & >= 4 words), keep it; only merge if tiny
+    mergeTiny(flight, strike.length ? strike : outcome);
+  } else {
+    mergeTiny(flight, strike.length ? strike : outcome);
+  }
+  if (keeper.length) {
+    const kJoined = keeper.join(" ").trim();
+    if (kJoined.length < 24 || countWords(kJoined) < 4) {
+      outcome.unshift(...keeper);
+      keeper.length = 0;
+    }
+  }
+
+  // Clean detached beginnings on secondary buckets
+  if (flight.length) flight[0] = cleanDetachedStart(flight[0], false);
+  if (keeper.length) keeper[0] = cleanDetachedStart(keeper[0], false);
+  if (outcome.length && (strike.length || flight.length || keeper.length)) {
+    outcome[0] = cleanDetachedStart(outcome[0], true);
+  }
+
+  const outJoined = outcome.join(" ").trim();
+  if (outJoined && (outJoined.length < 16 || countWords(outJoined) < 3)) {
+    // Do not detach strike/flight/keeper if doing so would leave a 1-2 word outcome stub
+    return null;
+  }
+
   return { strike, flight, keeper, outcome };
 }
 
@@ -691,7 +744,7 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
   const OUTCOME_TYPES = new Set(["goal", "own_goal", "save", "miss", "post"]);
   const isStopWord = (s: string) => /(?:отмен|не\s+засчит|офсайд|вар(?![а-яё])|var(?![a-z])|флажок|проверя)/i.test(s || "");
 
-  let arr = out;
+  const arr = out;
   for (let i = 0; i < arr.length; i++) {
     const cur = arr[i];
     if (!cur || cur.min < 0) continue;
@@ -711,9 +764,8 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
           break;
         }
       }
-      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower);
+      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower, cur.players?.[0] || "");
       if (!phases) continue;
-      // Preserve phantom-goal detection in normalizeEvents when LLM claimed a goal inside shot without any goal/disallowedGoal event
       const hasOutcome = phases.outcome.length > 0;
       if (hasOutcome && !hasGoalRes && resIdx < 0 && /(?:г+о+о*л+[!]|мяч\s+(?:в\s+сетке|в\s+воротах))/i.test(phases.outcome.join(" "))) {
         continue;
@@ -722,35 +774,23 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
         cur.text = phases.strike.join(" ");
         const beats: any[] = [];
         if (!hasHlBetween) {
+          // Keep speaker ONLY on cur (the first beat); never spam speaker onto follow-up highlight beats
           if (phases.flight.length > 0) {
-            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.flight.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.flight.join(" ") });
           }
           if (phases.keeper.length > 0) {
-            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" ") });
           }
         }
         if (beats.length > 0) {
           const nextEv = arr[i + 1];
-          const neededSpan = beats.length + 1;
-          if (nextEv && nextEv.min >= 0) {
-            const curGap = tOf(nextEv) - tCur;
-            if (curGap < neededSpan * 2) {
-              const wantShift = neededSpan * 2 - curGap;
-              const lastT = tOf(arr[arr.length - 1]);
-              const shift = Math.max(0, Math.min(wantShift, maxAllowedSec - lastT));
-              if (shift > 0) {
-                for (let j = i + 1; j < arr.length; j++) setT(arr[j], tOf(arr[j]) + shift);
-              }
-            }
-            const avail = Math.max(0, tOf(nextEv) - tCur);
-            for (let k = 0; k < beats.length; k++) {
-              const dt = avail >= beats.length + 1
-                ? Math.round(((k + 1) * avail) / (beats.length + 1))
-                : Math.min(avail, k + 1);
-              setT(beats[k], tCur + dt);
-            }
-          } else {
-            for (let k = 0; k < beats.length; k++) setT(beats[k], tCur + (k + 1) * 2);
+          const tNext = nextEv && nextEv.min >= 0 ? tOf(nextEv) : Math.min(maxAllowedSec, tCur + beats.length * 2 + 2);
+          const avail = Math.max(0, tNext - tCur);
+          for (let k = 0; k < beats.length; k++) {
+            const dt = avail >= beats.length + 1
+              ? Math.round(((k + 1) * avail) / (beats.length + 1))
+              : Math.min(avail, k + 1);
+            setT(beats[k], tCur + dt);
           }
           arr.splice(i + 1, 0, ...beats);
           i += beats.length;
@@ -765,27 +805,16 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
       const tCur = tOf(cur);
       const hasFollowRes = arr.slice(i + 1).some((nx) => tOf(nx) - tCur <= 35 && (RESOLUTION_SET.has(nx.type) || nx.disallowedGoal));
       if (!hasFollowRes) continue;
-      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower);
+      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower, cur.players?.[0] || "");
       if (!phases) continue;
       const preOnly = [...phases.strike, ...phases.flight];
       if (phases.flight.length > 0 && phases.keeper.length > 0) {
         cur.text = phases.flight.join(" ");
-        const keeperEv: any = { min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) };
+        const keeperEv: any = { min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" ") };
         const nextEv = arr[i + 1];
-        if (nextEv && nextEv.min >= 0) {
-          const gap = tOf(nextEv) - tCur;
-          if (gap < 4) {
-            const lastT = tOf(arr[arr.length - 1]);
-            const shift = Math.max(0, Math.min(4 - gap, maxAllowedSec - lastT));
-            if (shift > 0) {
-              for (let j = i + 1; j < arr.length; j++) setT(arr[j], tOf(arr[j]) + shift);
-            }
-          }
-          const avail = Math.max(0, tOf(nextEv) - tCur);
-          setT(keeperEv, tCur + (avail >= 2 ? Math.floor(avail / 2) : avail));
-        } else {
-          setT(keeperEv, tCur + 2);
-        }
+        const tNext = nextEv && nextEv.min >= 0 ? tOf(nextEv) : Math.min(maxAllowedSec, tCur + 4);
+        const avail = Math.max(0, tNext - tCur);
+        setT(keeperEv, tCur + (avail >= 2 ? Math.floor(avail / 2) : avail));
         arr.splice(i + 1, 0, keeperEv);
         i += 1;
       } else if (phases.outcome.length > 0 && (preOnly.length > 0 || phases.keeper.length > 0)) {
@@ -809,7 +838,10 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
         }
       }
       if (hadVarRecently) continue;
-      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower);
+      const shooterForPronoun = cur.type === "save"
+        ? (cur.players?.[1] || "")
+        : (cur.type !== "own_goal" ? (cur.players?.[0] || "") : "");
+      const phases = splitAttackTextIntoPhases(cur.text, gkNamesLower, shooterForPronoun);
       if (!phases || phases.outcome.length === 0) continue;
       const hasPreBeats = phases.strike.length > 0 || phases.flight.length > 0 || phases.keeper.length > 0;
       if (!hasPreBeats) continue;
@@ -820,6 +852,8 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
         if (arr[j]?.type === "highlight" && tCur - tOf(arr[j]) <= 25) existingHlCount++;
       }
 
+      const fullEpisodeText = cur.text;
+      const firstSpeaker = cur.speaker ? String(cur.speaker) : "";
       const preBeats: any[] = [];
       if (recentShotIdx < 0 && phases.strike.length > 0) {
         const attackTeam = cur.type === "save"
@@ -845,48 +879,47 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
           type: "shot",
           players: shotPlayers,
           pids: shotPids,
-          xg: 0.14,
-          text: phases.strike.join(" "),
-          ...(cur.speaker ? { speaker: cur.speaker } : {})
+          xg: estimateContextualXg(cur, fullEpisodeText, cur.type),
+          ...(cur.shot_zone ? { shot_zone: cur.shot_zone } : {}),
+          ...(cur.goal_target ? { goal_target: cur.goal_target } : {}),
+          text: phases.strike.join(" ")
         });
       }
       const hlTeam = cur.type === "save"
         ? (cur.team === "home" ? "away" : cur.team === "away" ? "home" : "none")
         : cur.team;
       if (phases.flight.length > 0 && existingHlCount === 0) {
-        preBeats.push({ min: cur.min, sec: cur.sec, team: hlTeam, type: "highlight", players: [], pids: [], text: phases.flight.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+        preBeats.push({ min: cur.min, sec: cur.sec, team: hlTeam, type: "highlight", players: [], pids: [], text: phases.flight.join(" ") });
       }
       if (phases.keeper.length > 0 && existingHlCount < 2) {
-        preBeats.push({ min: cur.min, sec: cur.sec, team: hlTeam, type: "highlight", players: [], pids: [], text: phases.keeper.join(" "), ...(cur.speaker ? { speaker: cur.speaker } : {}) });
+        preBeats.push({ min: cur.min, sec: cur.sec, team: hlTeam, type: "highlight", players: [], pids: [], text: phases.keeper.join(" ") });
       }
 
-      cur.text = phases.outcome.join(" ");
-
       if (preBeats.length > 0) {
+        // Assign speaker ONLY to the very first beat of the sequence; remove speaker from cur so it isn't spammed 3-4 times
+        if (firstSpeaker) {
+          preBeats[0].speaker = firstSpeaker;
+          delete cur.speaker;
+        }
+        cur.text = phases.outcome.join(" ");
+
+        // Place preBeats strictly inside the existing window [tPrev .. tCur] without ever pushing later events forward
         const prevEv = i > 0 ? arr[i - 1] : null;
-        const tPrev = prevEv && prevEv.min >= 0 ? tOf(prevEv) : minAllowedSec - 1;
-        const desiredGap = preBeats.length * 2;
-        if (tCur - desiredGap > tPrev) {
+        const tPrev = prevEv && prevEv.min >= 0 ? tOf(prevEv) : minAllowedSec;
+        const availGap = Math.max(0, tCur - tPrev);
+        if (availGap >= preBeats.length + 1) {
+          const step = Math.min(3, Math.max(1, Math.floor(availGap / (preBeats.length + 1))));
           for (let k = 0; k < preBeats.length; k++) {
-            setT(preBeats[k], tCur - (preBeats.length - k) * 2);
+            setT(preBeats[k], Math.max(tPrev + 1, tCur - (preBeats.length - k) * step));
+          }
+        } else if (availGap > 0) {
+          for (let k = 0; k < preBeats.length; k++) {
+            const dt = Math.floor((k * availGap) / preBeats.length);
+            setT(preBeats[k], tPrev + dt);
           }
         } else {
-          const startT = Math.max(minAllowedSec, tPrev + 1);
-          const reqCurT = startT + preBeats.length * 2;
-          if (reqCurT > tCur) {
-            const lastT = tOf(arr[arr.length - 1]);
-            const shift = Math.max(0, Math.min(reqCurT - tCur, maxAllowedSec - lastT));
-            if (shift > 0) {
-              for (let j = i; j < arr.length; j++) setT(arr[j], tOf(arr[j]) + shift);
-            }
-          }
-          const updatedCurT = tOf(cur);
-          const span = Math.max(0, updatedCurT - startT);
           for (let k = 0; k < preBeats.length; k++) {
-            const dt = span >= preBeats.length
-              ? Math.floor((k * span) / preBeats.length)
-              : Math.min(span, k);
-            setT(preBeats[k], startT + dt);
+            setT(preBeats[k], tCur);
           }
         }
         arr.splice(i, 0, ...preBeats);
@@ -1319,7 +1352,20 @@ function normalizeEvents(raw, a, b, ctx, prev, minEv = 3, opts?: { strictLegionS
           delete cur.ban_matches;
           delete cur.ban_days;
           delete cur.ban_all;
-          cur.text = `${String(cur.text || "").replace(/красн[а-яё]*\s+карточк[а-яё]*/gi, "строгое предупреждение (жёлтая карточка)").replace(/удален[а-яё]*|удаля[ею]т\s+с\s+поля/gi, "получает жёлтую карточку")} (арбитр ограничился жёлтой карточкой).`;
+          const actorLabel = cur.person || cur.players?.[0] || "нарушитель";
+          if (cur.person) {
+            cur.text = `${actorLabel} чересчур бурно реагирует на эпизод у бровки, но арбитр ограничивается жёлтой карточкой.`;
+          } else if (cur.benchCard) {
+            cur.text = `Жёлтая карточка со скамейки: ${actorLabel} получает строгое предупреждение за эмоции в технической зоне.`;
+          } else {
+            const yellowVariants = [
+              `Жёсткий стык! ${actorLabel} играет на грани фола, но арбитр ограничивается жёлтой карточкой.`,
+              `${actorLabel} срывает эпизод грубым нарушением — рефери после паузы достаёт жёлтую карточку и оставляет игрока на поле.`,
+              `Арбитр гасит страсти жёлтой карточкой: ${actorLabel} получает строгое предупреждение за этот эпизод.`,
+              `${actorLabel} опасно действует в единоборстве — судья выписывает жёлтую карточку, не доводя дело до удаления.`
+            ];
+            cur.text = yellowVariants[(Number(cur.min || 0) + i) % yellowVariants.length];
+          }
           if (actorKey) ycNamesSoFar.add(actorKey);
           continue;
         }
@@ -1374,7 +1420,6 @@ function normalizeEvents(raw, a, b, ctx, prev, minEv = 3, opts?: { strictLegionS
       }
     }
   }
-  // Split bundled shot/flight/keeper/outcome commentary into sequential live beats (shot -> highlight(flight) -> highlight(keeper) -> outcome)
   if (minEv > 0 && out.length > 0) {
     out = splitAndSanitizeAttackEvents(out, ctx, a, b, totalMin, breakMins);
   }
@@ -1417,7 +1462,11 @@ function normalizeEvents(raw, a, b, ctx, prev, minEv = 3, opts?: { strictLegionS
           if (!hasExactCurrentScore) {
             if (ev.type === "halftime" || ev.type === "fulltime" || opts?.lenient) {
               const lastSc = foundScores[foundScores.length - 1];
-              ev.text = ev.text.replace(lastSc.full, lastSc.full.replace(/\d{1,2}\s*:\s*\d{1,2}/, `${runH}:${runA}`));
+              if (runH !== runA && /ничь/i.test(lastSc.full)) {
+                ev.text = `${ev.text.trim()} Текущий счёт — ${runH}:${runA}.`;
+              } else {
+                ev.text = ev.text.replace(lastSc.full, lastSc.full.replace(/\d{1,2}\s*:\s*\d{1,2}/, `${runH}:${runA}`));
+              }
             } else {
               const badSc = foundScores[0];
               fatalProbs.push(`в событии ${ev.min}' (${ev.type}) указан счёт ${badSc.x}:${badSc.y}, хотя по событиям goal/own_goal счёт ${runH}:${runA}`);
@@ -4209,9 +4258,9 @@ ${__srvCtx.esc(__srvCtx.db.settings.siteUrl)}/#/match/${id}` : ""}`, { ruleKey: 
 function sanitizeShootoutText(txt: string): string {
   let s = String(txt || "").replace(/\s+/g, " ").trim();
   if (!s) return "";
-  s = s.replace(/кончиками\s+пальцев(?:\s+переводит|\s+касается|\s+отражает|\s+тащит)?/gi, "в отчаянном прыжке перчаткой");
-  s = s.replace(/^(?:Сейв!|Сейв\b[,!.:—-]*\s*)/i, "Вратарь спасает! ");
-  s = s.replace(/\s+Сейв!$/i, " Блестящее спасение!");
+  s = s.replace(/кончиками\s+пальцев/gi, "вытянутой перчаткой");
+  s = s.replace(/^(?:Сейв!|Сейв\b[,!.:—-]*\s*)/i, "Блестящее спасение вратаря! ");
+  s = s.replace(/\s+Сейв!$/i, " Надёжная игра голкипера!");
   return s.trim();
 }
 

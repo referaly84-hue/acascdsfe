@@ -396,11 +396,24 @@ function paintMatch() {
     const varBanner = isOngoingVar
       ? `<div class="var-live-banner ${isComplexVar ? 'complex' : ''}"><span class="var-live-dot"></span><div><b>📺 ${isComplexVar ? 'СЛОЖНАЯ ПРОВЕРКА ВАР' : 'ИДЁТ ПРОВЕРКА ВАР'}</b> · ${isComplexVar ? 'Арбитры изучают сложный эпизод (линии / монитор), напряжение растёт — ждём официального решения…' : 'Видеоассистенты проверяют эпизод — ждём решения арбитра…'}</div></div>`
       : '';
-    b.innerHTML = varBanner + '<div class="panel">' + [...evs].reverse().map((x: any) => {
+    b.innerHTML = varBanner + '<div class="panel">' + [...evs].map((x: any, chronoIdx: number) => {
+      const prevChrono = chronoIdx > 0 ? evs[chronoIdx - 1] : null;
       const isGoal = x.type === 'goal' || x.type === 'own_goal' || x.type === 'pen_shootout_goal';
       const isFact = x.type === 'fact';
-      const cls = isGoal ? 'goal' : (x.type === 'red' || x.type === 'pen_shootout_miss') ? 'red' : isFact ? 'fact' : ['yellow', 'injury', 'penalty', 'pen_shootout_start', 'pen_shootout_save', 'var', 'ref_error', 'highlight', 'incident', 'halftime', 'fulltime'].includes(x.type) || x.disallowedGoal || x.varPause ? 'key' : ['commentator_intro', 'tactical_note', 'stat_display'].includes(x.type) ? 'commentary' : '';
+      const cls = isGoal ? 'goal' : (x.type === 'red' || x.type === 'pen_shootout_miss') ? 'red' : isFact ? 'fact' : ['yellow', 'injury', 'penalty', 'sub', 'pen_shootout_start', 'pen_shootout_save', 'var', 'ref_error', 'highlight', 'incident', 'halftime', 'fulltime'].includes(x.type) || x.disallowedGoal || x.varPause ? 'key' : ['commentator_intro', 'tactical_note', 'stat_display'].includes(x.type) ? 'commentary' : '';
       const tLogo = x.team === 'home' ? (f.homeLogo || __cliCtx.teamLogo(f.home)) : (x.team === 'away' ? (f.awayLogo || __cliCtx.teamLogo(f.away)) : null);
+      const evIcon = __cliCtx.EVI[x.type] || '·';
+      const EVENT_LABELS: Record<string, string> = {
+        yellow: '🟨 Жёлтая карточка',
+        red: '🟥 Удаление',
+        sub: '🔁 Замена',
+        var: '📺 Проверка ВАР',
+        injury: '🚑 Травма',
+        offside: '🚫 Офсайд',
+        corner: '🚩 Угловой',
+        penalty: '🎯 Пенальти',
+        ref_error: '🧑‍⚖️ Ошибка арбитра'
+      };
       const scoreBadge = (x.type === 'goal' || x.type === 'own_goal')
         ? `<div class="pl"><b>${x.type === 'own_goal' ? '⚽ АВТОГОЛ' : '⚽ ГОЛ'} · ${x.score[0]}:${x.score[1]}</b></div>`
         : String(x.type || '').startsWith('pen_shootout_') && Array.isArray(x.penScore)
@@ -414,23 +427,46 @@ function paintMatch() {
         ? `<span class="ev-type-note">📖 Факт эфира${x.speaker ? ' · ' + __cliCtx.e(x.speaker) : ''}</span>`
         : x.type === 'verbal_warning'
           ? '<span class="ev-type-note warn-note">☝️ Устное внушение арбитра</span>'
-          : '';
-      const speakerHtml = (!isFact && x.speaker) ? `<span class="ev-speaker">🎙️ ${__cliCtx.e(x.speaker)}:</span>` : '';
+          : EVENT_LABELS[x.type]
+            ? `<span class="ev-type-note ${x.type === 'red' ? 'red-note' : x.type === 'sub' ? 'sub-note' : 'warn-note'}">${EVENT_LABELS[x.type]}</span>`
+            : '';
+      const prevDt = prevChrono ? Math.abs(((Number(x.min) || 0) * 60 + (Number(x.sec) || 0)) - ((Number(prevChrono.min) || 0) * 60 + (Number(prevChrono.sec) || 0))) : 999;
+      const sameConsecutiveSpeaker = !!(prevChrono && x.speaker && prevChrono.speaker === x.speaker && prevDt <= 15);
+      const speakerHtml = (!isFact && x.speaker && !sameConsecutiveSpeaker) ? `<span class="ev-speaker">🎙️ ${__cliCtx.e(x.speaker)}:</span>` : '';
       let evTextClean = String(x.text || '');
-      if (speakerHtml && x.speaker) {
+      if (x.speaker) {
         const spEsc = String(x.speaker).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         evTextClean = evTextClean.replace(new RegExp(`^\\s*${spEsc}\\s*[:—\\-]\\s*`, 'i'), '').trim();
       }
       const timeLabel = x.penKickLabel ? __cliCtx.e(x.penKickLabel) : (x.min < 0 ? 'до матча' : fmtEvT(x));
       const personBadge = x.person ? `<div class="pl">👔 ${__cliCtx.e(x.person)} <span class="muted small">(${x.role === 'head' ? 'гл. тренер' : 'тренерский штаб'})</span></div>` : '';
       const benchBadge = x.benchCard ? ' <span class="tag" style="font-size:10.5px;background:#f1f5f9;color:#475569;border-color:#cbd5e1">со скамейки</span>' : '';
-      const playersLine = cls && !isFact && x.players?.length ? `<div class="pl">${__cliCtx.e(x.players.join(', '))}${benchBadge}</div>` : (x.benchCard ? `<div class="pl">${benchBadge}</div>` : '');
+      let playersLine = '';
+      if (!isFact && !['lineup', 'warmup', 'walkout', 'anthem'].includes(x.type) && Array.isArray(x.players) && x.players.length) {
+        if (x.type === 'sub') {
+          const inP = x.players[0];
+          const outP = x.players[1];
+          if (inP && outP) {
+            playersLine = `<div class="pl">⬆️ <b>${__cliCtx.e(inP)}</b> <span class="muted">вместо</span> ⬇️ ${__cliCtx.e(outP)}${benchBadge}</div>`;
+          } else if (inP) {
+            playersLine = `<div class="pl">⬆️ Выходит: <b>${__cliCtx.e(inP)}</b>${benchBadge}</div>`;
+          } else if (outP) {
+            playersLine = `<div class="pl">⬇️ Уходит: ${__cliCtx.e(outP)}${benchBadge}</div>`;
+          }
+        } else if (x.type === 'goal' && x.players.length >= 2) {
+          playersLine = `<div class="pl">⚽ <b>${__cliCtx.e(x.players[0])}</b> <span class="muted">(пас: ${__cliCtx.e(x.players.slice(1).join(', '))})</span>${benchBadge}</div>`;
+        } else {
+          playersLine = `<div class="pl">${__cliCtx.e(x.players.join(', '))}${benchBadge}</div>`;
+        }
+      } else if (x.benchCard) {
+        playersLine = `<div class="pl">${benchBadge}</div>`;
+      }
       return `<div class="ev ${cls}">
         <div class="m">${timeLabel}</div>
-        <div>${tLogo ? `<img class="t-logo" src="${tLogo}" alt=""/>` : (__cliCtx.EVI[x.type] || '·')}</div>
+        <div class="ev-mark"><span class="ev-ic" title="${__cliCtx.e(x.type || '')}">${evIcon}</span>${tLogo ? `<img class="t-logo ev-tm" src="${tLogo}" alt=""/>` : ''}</div>
         <div>${typeNote}${speakerHtml}${__cliCtx.e(evTextClean)}${personBadge}${playersLine}${scoreBadge}</div>
       </div>`;
-    }).join('') + '</div>';
+    }).reverse().join('') + '</div>';
   } else if (mtab === 'stats') {
     if (f.tech) {
       b.innerHTML = `<div class="panel" style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:14px 16px"><b>🚫 Техническое поражение (${f.hg}:${f.ag})</b><div style="margin-top:6px;font-size:13.5px">${f.note ? __cliCtx.e(f.note) : 'Матч не состоялся на поле, статистика игроков и команд не начислялась.'}</div></div>`;

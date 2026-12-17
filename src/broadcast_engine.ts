@@ -1512,10 +1512,10 @@ const POST_PHRASE_POOL = [
 ];
 
 const SHOT_LEAD_REPLACEMENTS = [
-  "подхватывает мяч на свободном пространстве и резко пробивает по воротам",
-  "находит коридор перед штрафной и плотно прикладывается по мячу",
-  "мгновенно подрабатывает снаряд под рабочую ногу и наносит хлёсткий удар",
-  "опережает опекуна на полшага и без промедления бьёт в створ"
+  "подбирает мяч на свободном пространстве и хлестко заряжает",
+  "принимает передачу перед штрафной и резко пробивает",
+  "укрощает снаряд в касание и тут же стреляет",
+  "опережает защитника на полшага и без промедления бьёт"
 ];
 
 const VARIED_TRANSITION_PREFIXES = [
@@ -1600,11 +1600,11 @@ export function diversifyMatchEvents(events: any[], prevEvents: any[], ctx: any)
 
       if (isOpenerStreak || (isDupSkeleton && txt.length < 140)) {
         const pref = VARIED_TRANSITION_PREFIXES[(prefixIdx++ + idx) % VARIED_TRANSITION_PREFIXES.length];
+        const SAFE_LOWER_START_RE = /^(?:Мяч|Снаряд|Быстр|Остр|Резк|Мощн|Дальн|Плотн|Точн|Опасн|Очередн|После|Снова|Тут|Сейчас|Сразу|Через|Вдоль|Футболист|Игрок|Защитник|Полузащитник|Нападающий|Голкипер|Вратарь|Команда|Хозяева|Гости|Подача|Передача|Прострел|Навес|Отбор|Перехват|Удар|Штрафн|Углов)/;
         const firstChar = txt.charAt(0);
-        const loweredStart = firstChar && firstChar === firstChar.toUpperCase() && !/^[А-ЯЁ]{2,}/.test(txt.slice(0, 4))
-          ? firstChar.toLowerCase() + txt.slice(1)
-          : txt;
-        txt = `${pref}${loweredStart}`;
+        const shouldLower = SAFE_LOWER_START_RE.test(txt) && firstChar && firstChar === firstChar.toUpperCase() && !/^[А-ЯЁ]{2,}/.test(txt.slice(0, 4));
+        const bodyStart = shouldLower ? firstChar.toLowerCase() + txt.slice(1) : txt;
+        txt = `${pref}${bodyStart}`;
       }
       seenSkeletons.add(sk);
       if (op) seenOpenerSeq.push(op);
